@@ -1,0 +1,147 @@
+############################
+# @author EliasDH Team     #
+# @see https://eliasdh.com #
+# @since 27/07/2026        #
+############################
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+    name: eliasdh-coredns-serviceaccount
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+    name: eliasdh-coredns-clusterrole
+rules:
+    - apiGroups: ["networking.k8s.io"]
+      resources: ["ingresses"]
+      verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+    name: eliasdh-coredns-clusterrolebinding
+subjects:
+    - kind: ServiceAccount
+      name: eliasdh-coredns-serviceaccount
+      namespace: kube-system
+roleRef:
+    kind: ClusterRole
+    name: eliasdh-coredns-clusterrole
+    apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+    name: eliasdh-coredns-role
+    namespace: kube-system
+rules:
+    - apiGroups: [""]
+      resources: ["configmaps"]
+      resourceNames: ["coredns"]
+      verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+    name: eliasdh-coredns-rolebinding
+    namespace: kube-system
+subjects:
+    - kind: ServiceAccount
+      name: eliasdh-coredns-serviceaccount
+      namespace: kube-system
+roleRef:
+    kind: Role
+    name: eliasdh-coredns-role
+    apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+    name: eliasdh-coredns-configmap
+    namespace: kube-system
+data:
+    sync.sh: |
+        #!/bin/bash
+        set -euo pipefail
+
+        INGRESS_IP="${INGRESS_IP:-192.168.1.200}"
+        COREFILE="/tmp/Corefile"
+        PATCH="/tmp/patch.yaml"
+
+        HOSTS="$(kubectl get ingress -A -o jsonpath='{range .items[*]}{range .spec.rules[*]}{.host}{"\n"}{end}{end}' | sort -u | grep -v '^$' || true)"
+
+        {
+            echo '.:53 {'
+            echo '    errors'
+            echo '    health {'
+            echo '        lameduck 5s'
+            echo '    }'
+            echo '    ready'
+            echo '    kubernetes cluster.local in-addr.arpa ip6.arpa {'
+            echo '        pods insecure'
+            echo '        fallthrough in-addr.arpa ip6.arpa'
+            echo '        ttl 30'
+            echo '    }'
+            echo '    hosts {'
+            for h in $HOSTS; do
+                echo "        ${INGRESS_IP} ${h}"
+            done
+            echo '        fallthrough'
+            echo '    }'
+            echo '    prometheus :9153'
+            echo '    forward . /etc/resolv.conf {'
+            echo '        max_concurrent 1000'
+            echo '    }'
+            echo '    cache 30'
+            echo '    loop'
+            echo '    reload'
+            echo '    loadbalance'
+            echo '}'
+        } > "$COREFILE"
+
+        {
+            echo 'data:'
+            echo '  Corefile: |'
+            sed 's/^/    /' "$COREFILE"
+        } > "$PATCH"
+
+        kubectl patch configmap coredns -n kube-system --type merge --patch-file="$PATCH"
+        echo "CoreDNS Corefile bijgewerkt met $(echo "$HOSTS" | grep -c . || true) host(s)."
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+    name: eliasdh-coredns-cronjob
+    namespace: kube-system
+spec:
+    schedule: "* * * * *"
+    concurrencyPolicy: Forbid
+    successfulJobsHistoryLimit: 1
+    failedJobsHistoryLimit: 3
+    jobTemplate:
+        spec:
+            backoffLimit: 1
+            activeDeadlineSeconds: 50
+            template:
+                spec:
+                    serviceAccountName: eliasdh-coredns-serviceaccount
+                    restartPolicy: Never
+                    containers:
+                        - name: eliasdh-coredns-cronjob
+                          image: bitnami/kubectl:latest
+                          command: ["/bin/bash", "/scripts/sync.sh"]
+                          env:
+                              - name: INGRESS_IP
+                                value: "192.168.1.200"
+                          volumeMounts:
+                              - name: script
+                                mountPath: /scripts
+                    volumes:
+                        - name: script
+                          configMap:
+                              name: eliasdh-coredns-configmap
+                              defaultMode: 0755
+---

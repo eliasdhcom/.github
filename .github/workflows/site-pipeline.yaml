@@ -44,11 +44,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          REBUILD: ${{ contains(toJSON(github.event.commits.*.message), '[rebuild]') }}
         run: |
           all=false
           files=""
           base=""
-          if [ "$EVENT" = "workflow_dispatch" ]; then
+          if [ "$EVENT" = "workflow_dispatch" ] || [ "$REBUILD" = "true" ]; then
             all=true
           elif [ "$EVENT" = "pull_request" ]; then
             base="$PR_BASE"
@@ -95,21 +96,34 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
           echo "$GHCR_TOKEN" | docker login ghcr.io -u eliasdhcom --password-stdin
+      - name: Work out the new version
+        id: version
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: eliasdhcom/.github/.github/actions/image-version@main
+        with:
+          image: ghcr.io/eliasdhcom/${{ inputs.namespace }}-${{ matrix.part }}
+          mode: next
+          bump: ${{ contains(toJSON(github.event.commits.*.message), '[major]') && 'major' || contains(toJSON(github.event.commits.*.message), '[minor]') && 'minor' || 'patch' }}
+          token: ${{ secrets.GHCR_TOKEN }}
       - name: Build the image
         env:
-          IMAGE: ghcr.io/eliasdhcom/${{ inputs.namespace }}-${{ matrix.part }}:latest
+          IMAGE: ghcr.io/eliasdhcom/${{ inputs.namespace }}-${{ matrix.part }}
+          VERSION: ${{ steps.version.outputs.version }}
           PUSH: ${{ github.event_name != 'pull_request' && '--push' || '' }}
           CONTEXT: ${{ matrix.part == 'frontend' && 'App/Frontend' || 'App/Backend' }}
         run: |
-          docker build -t "$IMAGE" "./$CONTEXT"
+          docker build -t "$IMAGE:latest" ${VERSION:+-t "$IMAGE:$VERSION"} "./$CONTEXT"
           if [ -n "$PUSH" ]; then
-            for attempt in 1 2 3; do
-              docker push "$IMAGE" && break
-              if [ "$attempt" = "3" ]; then exit 1; fi
-              sleep 15
+            for tag in "$VERSION" latest; do
+              for attempt in 1 2 3; do
+                docker push "$IMAGE:$tag" && break
+                if [ "$attempt" = "3" ]; then exit 1; fi
+                sleep 15
+              done
             done
+            echo "Pushed $IMAGE:$VERSION"
           fi
-      - name: Keep only the five newest untagged images
+      - name: Keep only the five newest versions
         if: ${{ github.event_name != 'pull_request' }}
         continue-on-error: true
         uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55
@@ -118,7 +132,6 @@ jobs:
           package-name: ${{ inputs.namespace }}-${{ matrix.part }}
           package-type: container
           min-versions-to-keep: 5
-          delete-only-untagged-versions: 'true'
           token: ${{ secrets.GHCR_TOKEN }}
 
   deploy:
@@ -128,8 +141,27 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Find the newest frontend version
+        id: frontend
+        uses: eliasdhcom/.github/.github/actions/image-version@main
+        with:
+          image: ghcr.io/eliasdhcom/${{ inputs.namespace }}-frontend
+          mode: current
+          token: ${{ secrets.GHCR_TOKEN }}
+      - name: Find the newest backend version
+        id: backend
+        if: ${{ hashFiles('App/Backend/package.json') != '' }}
+        uses: eliasdhcom/.github/.github/actions/image-version@main
+        with:
+          image: ghcr.io/eliasdhcom/${{ inputs.namespace }}-backend
+          mode: current
+          token: ${{ secrets.GHCR_TOKEN }}
       - name: Notify EliasDH App to apply the manifests and restart the deployments
         env:
+          FRONTEND_VERSION: ${{ steps.frontend.outputs.version }}
+          FRONTEND_VERSIONS: ${{ steps.frontend.outputs.versions }}
+          BACKEND_VERSION: ${{ steps.backend.outputs.version }}
+          BACKEND_VERSIONS: ${{ steps.backend.outputs.versions }}
           NAMESPACE: ${{ inputs.namespace }}
           DOMAIN: ${{ inputs.target_domain || inputs.domain }}
           SECRET_PREFIX: ${{ inputs.secret_prefix }}
@@ -142,11 +174,14 @@ jobs:
           CLUSTER_DEPLOY_TOKEN: ${{ secrets.CLUSTER_DEPLOY_TOKEN }}
           SECRETS_JSON: ${{ toJSON(secrets) }}
         run: |
-          IMAGES="ghcr.io/eliasdhcom/$NAMESPACE-frontend:latest"
-          if [ -f App/Backend/package.json ]; then
-            IMAGES="$IMAGES"$'\n'"ghcr.io/eliasdhcom/$NAMESPACE-backend:latest"
+          FRONTEND="ghcr.io/eliasdhcom/$NAMESPACE-frontend"
+          BACKEND="ghcr.io/eliasdhcom/$NAMESPACE-backend"
+          IMAGES_JSON=$(jq -nc --arg image "$FRONTEND:$FRONTEND_VERSION" '[$image]')
+          VERSIONS_JSON=$(jq -nc --arg image "$FRONTEND" --argjson list "$FRONTEND_VERSIONS" '{($image): $list}')
+          if [ -n "$BACKEND_VERSION" ]; then
+            IMAGES_JSON=$(jq -c --arg image "$BACKEND:$BACKEND_VERSION" '. + [$image]' <<< "$IMAGES_JSON")
+            VERSIONS_JSON=$(jq -c --arg image "$BACKEND" --argjson list "$BACKEND_VERSIONS" '. + {($image): $list}' <<< "$VERSIONS_JSON")
           fi
-          IMAGES_JSON=$(printf '%s' "$IMAGES" | jq -R . | jq -sc .)
 
           MANIFESTS_TMP=$(mktemp)
           if [ -f Kubernetes/Secret.template.yaml ]; then
@@ -189,5 +224,5 @@ jobs:
             -H "X-API-Key: $ELIASDH_API_KEY" \
             -H "X-Deploy-Token: $CLUSTER_DEPLOY_TOKEN" \
             -H "Content-Type: application/json" \
-            -d "$(jq -nc --arg ns "$NAMESPACE" --arg domain "$DOMAIN" --argjson images "$IMAGES_JSON" --argjson manifests "$MANIFESTS_JSON" --arg runId "$RUN_ID" \
-              '{namespace: $ns, domain: $domain, images: $images, manifests: $manifests, runId: $runId}')"
+            -d "$(jq -nc --arg ns "$NAMESPACE" --arg domain "$DOMAIN" --argjson images "$IMAGES_JSON" --argjson manifests "$MANIFESTS_JSON" --argjson versions "$VERSIONS_JSON" --arg runId "$RUN_ID" \
+              '{namespace: $ns, domain: $domain, images: $images, versions: $versions, manifests: $manifests, runId: $runId}')"

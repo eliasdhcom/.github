@@ -1,0 +1,185 @@
+############################
+# @author EliasDH Team     #
+# @see https://eliasdh.com #
+# @since 21/12/2026        #
+############################
+name: Site pipeline
+
+on:
+  workflow_call:
+    inputs:
+      namespace:
+        description: 'Kubernetes namespace of the site, also the prefix of its images'
+        required: true
+        type: string
+      domain:
+        description: 'Main host of the site'
+        required: true
+        type: string
+      secret_prefix:
+        description: 'Prefix tried first when a secret of the template is looked up'
+        required: false
+        type: string
+        default: ''
+      target_domain:
+        description: 'Override the Ingress host (used by the Demo/Publish flow)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      parts: ${{ steps.detect.outputs.parts }}
+      any: ${{ steps.detect.outputs.any }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Detect what changed
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          all=false
+          files=""
+          base=""
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            all=true
+          elif [ "$EVENT" = "pull_request" ]; then
+            base="$PR_BASE"
+          else
+            base=$(gh run list --workflow deploy.yaml --branch main --status success --limit 1 --json headSha --jq '.[0].headSha // empty' || true)
+          fi
+          if [ "$all" != "true" ]; then
+            if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              all=true
+            else
+              files=$(git diff --name-only "$base" HEAD)
+            fi
+          fi
+          echo "all=$all"
+          echo "$files"
+          flag() {
+            if [ "$all" = "true" ] || printf '%s\n' "$files" | grep -Eq "$1"; then echo true; else echo false; fi
+          }
+          parts=()
+          if [ "$(flag '^App/Frontend/')" = "true" ]; then parts+=(frontend); fi
+          if [ -f App/Backend/package.json ] && [ "$(flag '^App/Backend/')" = "true" ]; then parts+=(backend); fi
+          deploy=$(flag '^(Kubernetes/|\.github/workflows/deploy\.yaml$)')
+          any=false
+          if [ ${#parts[@]} -gt 0 ] || [ "$deploy" = "true" ]; then any=true; fi
+          {
+            echo "parts=$(printf '%s\n' "${parts[@]}" | jq -R . | jq -sc 'map(select(length > 0))')"
+            echo "any=$any"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: ${{ needs.changes.outputs.parts != '[]' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        part: ${{ fromJSON(needs.changes.outputs.parts) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+      - name: Login to GHCR
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u eliasdhcom --password-stdin
+      - name: Build the image
+        env:
+          IMAGE: ghcr.io/eliasdhcom/${{ inputs.namespace }}-${{ matrix.part }}:latest
+          PUSH: ${{ github.event_name != 'pull_request' && '--push' || '' }}
+          CONTEXT: ${{ matrix.part == 'frontend' && 'App/Frontend' || 'App/Backend' }}
+        run: |
+          docker build $PUSH -t "$IMAGE" "./$CONTEXT"
+      - name: Keep only the five newest untagged images
+        if: ${{ github.event_name != 'pull_request' }}
+        continue-on-error: true
+        uses: actions/delete-package-versions@v5
+        with:
+          owner: eliasdhcom
+          package-name: ${{ inputs.namespace }}-${{ matrix.part }}
+          package-type: container
+          min-versions-to-keep: 5
+          delete-only-untagged-versions: 'true'
+          token: ${{ secrets.GHCR_TOKEN }}
+
+  deploy:
+    needs: [changes, build]
+    if: ${{ always() && github.event_name != 'pull_request' && vars.DEPLOY != 'false' && needs.changes.outputs.any == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+      - name: Notify EliasDH App to apply the manifests and restart the deployments
+        env:
+          NAMESPACE: ${{ inputs.namespace }}
+          DOMAIN: ${{ inputs.target_domain || inputs.domain }}
+          SECRET_PREFIX: ${{ inputs.secret_prefix }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          GHCR_REGISTRY: ghcr.io
+          GHCR_USERNAME: eliasdhcom
+          GHCR_EMAIL: info@eliasdh.com
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          ELIASDH_API_KEY: ${{ secrets.ELIASDH_API_KEY }}
+          CLUSTER_DEPLOY_TOKEN: ${{ secrets.CLUSTER_DEPLOY_TOKEN }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: |
+          IMAGES="ghcr.io/eliasdhcom/$NAMESPACE-frontend:latest"
+          if [ -f App/Backend/package.json ]; then
+            IMAGES="$IMAGES"$'\n'"ghcr.io/eliasdhcom/$NAMESPACE-backend:latest"
+          fi
+          IMAGES_JSON=$(printf '%s' "$IMAGES" | jq -R . | jq -sc .)
+
+          MANIFESTS_TMP=$(mktemp)
+          if [ -f Kubernetes/Secret.template.yaml ]; then
+            VARS=$(grep -o '\${[A-Za-z_][A-Za-z0-9_]*}' Kubernetes/Secret.template.yaml | sort -u)
+            for var in $(printf '%s\n' "$VARS" | tr -d '${}'); do
+              value=$(printf '%s' "$SECRETS_JSON" | jq -r --arg p "$SECRET_PREFIX" --arg k "$var" '.[$p + $k] // .[$k] // empty')
+              if [ -z "$value" ]; then
+                echo "::error::Secret $SECRET_PREFIX$var is missing, the deploy is stopped so the running secret is not emptied"
+                exit 1
+              fi
+              export "$var=$value"
+            done
+            envsubst "$(printf '%s ' $VARS)" < Kubernetes/Secret.template.yaml | jq -R -s . >> "$MANIFESTS_TMP"
+          fi
+
+          jq -nc \
+            --arg ns "$NAMESPACE" --arg server "$GHCR_REGISTRY" \
+            --arg user "$GHCR_USERNAME" --arg pass "$GHCR_TOKEN" --arg email "$GHCR_EMAIL" \
+            '($user + ":" + $pass) as $userpass |
+             {
+               apiVersion: "v1",
+               kind: "Secret",
+               metadata: { name: "github-registry", namespace: $ns },
+               type: "kubernetes.io/dockerconfigjson",
+               stringData: {
+                 ".dockerconfigjson": ({ auths: { ($server): { username: $user, password: $pass, email: $email, auth: ($userpass | @base64) } } } | tojson)
+               }
+             }' | jq -R -s . >> "$MANIFESTS_TMP"
+
+          for f in Kubernetes/*.yaml; do
+            base=$(basename "$f")
+            [ "$base" = "Secret.yaml" ] && continue
+            [ "$base" = "Secret.template.yaml" ] && continue
+            jq -R -s . < "$f" >> "$MANIFESTS_TMP"
+          done
+          MANIFESTS_JSON=$(jq -sc . "$MANIFESTS_TMP")
+          rm -f "$MANIFESTS_TMP"
+
+          curl -sf -X POST "https://app.eliasdh.com/api/v1/cluster/deploy/restart" \
+            -H "X-API-Key: $ELIASDH_API_KEY" \
+            -H "X-Deploy-Token: $CLUSTER_DEPLOY_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -nc --arg ns "$NAMESPACE" --arg domain "$DOMAIN" --argjson images "$IMAGES_JSON" --argjson manifests "$MANIFESTS_JSON" --arg runId "$RUN_ID" \
+              '{namespace: $ns, domain: $domain, images: $images, manifests: $manifests, runId: $runId}')"

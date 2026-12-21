@@ -83,6 +83,7 @@ jobs:
     if: ${{ needs.changes.outputs.parts != '[]' }}
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         part: ${{ fromJSON(needs.changes.outputs.parts) }}
     steps:

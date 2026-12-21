@@ -1,24 +1,10 @@
 ![logo](https://eliasdh.com/assets/media/images/logo-github.png)
-# 💙🤍README🤍💙
+# 💙🤍.github🤍💙
 
-## 📘Table of Contents
+The defaults for every repository of the EliasDH organization: the code of conduct, contributing and security policy, and the organization profile (`profile/README.md`).
 
-1. [📘Table of Contents](#📘table-of-contents)
-2. [🖖Introduction](#🖖introduction)
-3. [🔗Links](#🔗links)
+`K8sInfra` documents how the clusters are set up.
 
----
+## Contact
 
-## 🖖Introduction
-
-I kindly request your thorough examination and absorption of the comprehensive documentation incorporated within the confines of this repository. Your diligent review of the diverse materials provided herein will undoubtedly enhance your understanding of the intricacies and nuances associated with the contents therein.
-
-Please also see following documents:
-- [LICENSE](LICENSE.md)
-- [SECURITY](SECURITY.md)
-- [CONTRIBUTING](CONTRIBUTING.md)
-- [CODE OF CONDUCT](CODE-OF-CONDUCT.md)
-
-## 🔗Links
-- 👯 Web hosting company [EliasDH.com](https://eliasdh.com).
-- 📫 How to reach us info@eliasdh.com
+info@eliasdh.com

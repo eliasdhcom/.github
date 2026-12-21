@@ -7,10 +7,6 @@
   <img src="https://raw.githubusercontent.com/eliasdhcom/.github/main/profile/assets/header-light.svg" width="880" alt="We build, host and maintain your website. A Belgian web hosting company running its own Kubernetes infrastructure. One point of contact, no technical knowledge needed.">
 </picture>
 
-<a href="https://status.eliasdh.com"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fstatus.eliasdh.com%2Fdata%2Fstatus.json&query=%24.overall&label=status&style=for-the-badge&color=4f94f0&labelColor=1f2328" alt="Live status of EliasDH"></a>
-<a href="https://eliasdh.com"><img src="https://img.shields.io/badge/website-eliasdh.com-4f94f0?style=for-the-badge&labelColor=1f2328" alt="Website eliasdh.com"></a>
-<a href="mailto:info@eliasdh.com"><img src="https://img.shields.io/badge/email-info%40eliasdh.com-4f94f0?style=for-the-badge&labelColor=1f2328" alt="Email info@eliasdh.com"></a>
-
 <h3>How a project ships</h3>
 
 <picture>

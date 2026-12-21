@@ -35,7 +35,7 @@ jobs:
       any: ${{ steps.detect.outputs.any }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           fetch-depth: 0
       - name: Detect what changed
@@ -88,7 +88,7 @@ jobs:
         part: ${{ fromJSON(needs.changes.outputs.parts) }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Login to GHCR
         if: ${{ github.event_name != 'pull_request' }}
         env:
@@ -112,7 +112,7 @@ jobs:
       - name: Keep only the five newest untagged images
         if: ${{ github.event_name != 'pull_request' }}
         continue-on-error: true
-        uses: actions/delete-package-versions@v5
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55
         with:
           owner: eliasdhcom
           package-name: ${{ inputs.namespace }}-${{ matrix.part }}
@@ -127,7 +127,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Notify EliasDH App to apply the manifests and restart the deployments
         env:
           NAMESPACE: ${{ inputs.namespace }}

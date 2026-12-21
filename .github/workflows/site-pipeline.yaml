@@ -101,7 +101,14 @@ jobs:
           PUSH: ${{ github.event_name != 'pull_request' && '--push' || '' }}
           CONTEXT: ${{ matrix.part == 'frontend' && 'App/Frontend' || 'App/Backend' }}
         run: |
-          docker build $PUSH -t "$IMAGE" "./$CONTEXT"
+          docker build -t "$IMAGE" "./$CONTEXT"
+          if [ -n "$PUSH" ]; then
+            for attempt in 1 2 3; do
+              docker push "$IMAGE" && break
+              if [ "$attempt" = "3" ]; then exit 1; fi
+              sleep 15
+            done
+          fi
       - name: Keep only the five newest untagged images
         if: ${{ github.event_name != 'pull_request' }}
         continue-on-error: true

@@ -33,6 +33,7 @@ jobs:
     outputs:
       parts: ${{ steps.detect.outputs.parts }}
       any: ${{ steps.detect.outputs.any }}
+      base: ${{ steps.detect.outputs.base }}
     steps:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -74,19 +75,48 @@ jobs:
           deploy=$(flag '^(Kubernetes/|\.github/workflows/deploy\.yaml$)')
           any=false
           if [ ${#parts[@]} -gt 0 ] || [ "$deploy" = "true" ]; then any=true; fi
+          if [ "$all" = "true" ]; then base=""; fi
           {
             echo "parts=$(printf '%s\n' "${parts[@]}" | jq -R . | jq -sc 'map(select(length > 0))')"
             echo "any=$any"
+            echo "base=$base"
           } >> "$GITHUB_OUTPUT"
 
-  build:
+  checks:
     needs: changes
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+      - name: Look for secrets in the new commits
+        env:
+          BASE: ${{ needs.changes.outputs.base }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          if [ -n "$BASE" ]; then range="$BASE..HEAD"; else range="-1"; fi
+          "$RUNNER_TEMP/gitleaks" git . --no-banner --redact --log-opts="$range"
+      - name: Check the dependencies for known vulnerabilities
+        run: |
+          for part in Frontend Backend; do
+            [ -f "App/$part/package-lock.json" ] || continue
+            echo "App/$part"
+            (cd "App/$part" && npm audit --omit=dev --package-lock-only --audit-level=high)
+          done
+
+  build:
+    needs: [changes, checks]
     if: ${{ needs.changes.outputs.parts != '[]' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         part: ${{ fromJSON(needs.changes.outputs.parts) }}
+    env:
+      IMAGE: ghcr.io/eliasdhcom/${{ inputs.namespace }}-${{ matrix.part }}
     steps:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -105,24 +135,39 @@ jobs:
           mode: next
           bump: ${{ contains(toJSON(github.event.commits.*.message), '[major]') && 'major' || contains(toJSON(github.event.commits.*.message), '[minor]') && 'minor' || 'patch' }}
           token: ${{ secrets.GHCR_TOKEN }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Build the image
-        env:
-          IMAGE: ghcr.io/eliasdhcom/${{ inputs.namespace }}-${{ matrix.part }}
-          VERSION: ${{ steps.version.outputs.version }}
-          PUSH: ${{ github.event_name != 'pull_request' && '--push' || '' }}
-          CONTEXT: ${{ matrix.part == 'frontend' && 'App/Frontend' || 'App/Backend' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: ${{ matrix.part == 'frontend' && 'App/Frontend' || 'App/Backend' }}
+          load: true
+          push: false
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ steps.version.outputs.version && format('{0}:{1}', env.IMAGE, steps.version.outputs.version) || '' }}
+          cache-from: type=gha,scope=${{ matrix.part }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.part }}
+      - name: Scan the image for known vulnerabilities
         run: |
-          docker build -t "$IMAGE:latest" ${VERSION:+-t "$IMAGE:$VERSION"} "./$CONTEXT"
-          if [ -n "$PUSH" ]; then
-            for tag in "$VERSION" latest; do
-              for attempt in 1 2 3; do
-                docker push "$IMAGE:$tag" && break
-                if [ "$attempt" = "3" ]; then exit 1; fi
-                sleep 15
-              done
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tar.gz" https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" image --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$IMAGE:latest"
+      - name: Push the image
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for tag in "$VERSION" latest; do
+            for attempt in 1 2 3; do
+              docker push "$IMAGE:$tag" && break
+              if [ "$attempt" = "3" ]; then exit 1; fi
+              sleep 15
             done
-            echo "Pushed $IMAGE:$VERSION"
-          fi
+          done
+          echo "Pushed $IMAGE:$VERSION"
       - name: Keep only the five newest versions
         if: ${{ github.event_name != 'pull_request' }}
         continue-on-error: true
@@ -135,7 +180,7 @@ jobs:
           token: ${{ secrets.GHCR_TOKEN }}
 
   deploy:
-    needs: [changes, build]
+    needs: [changes, checks, build]
     if: ${{ always() && github.event_name != 'pull_request' && vars.DEPLOY != 'false' && needs.changes.outputs.any == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-24.04
     steps:
@@ -157,6 +202,7 @@ jobs:
           mode: current
           token: ${{ secrets.GHCR_TOKEN }}
       - name: Notify EliasDH App to apply the manifests and restart the deployments
+        id: notify
         env:
           FRONTEND_VERSION: ${{ steps.frontend.outputs.version }}
           FRONTEND_VERSIONS: ${{ steps.frontend.outputs.versions }}
@@ -220,9 +266,37 @@ jobs:
           MANIFESTS_JSON=$(jq -sc . "$MANIFESTS_TMP")
           rm -f "$MANIFESTS_TMP"
 
-          curl -sf -X POST "https://app.eliasdh.com/api/v1/cluster/deploy/restart" \
+          if ! RESPONSE=$(curl -sS --fail-with-body -X POST "https://app.eliasdh.com/api/v1/cluster/deploy/restart" \
             -H "X-API-Key: $ELIASDH_API_KEY" \
             -H "X-Deploy-Token: $CLUSTER_DEPLOY_TOKEN" \
             -H "Content-Type: application/json" \
             -d "$(jq -nc --arg ns "$NAMESPACE" --arg domain "$DOMAIN" --argjson images "$IMAGES_JSON" --argjson manifests "$MANIFESTS_JSON" --argjson versions "$VERSIONS_JSON" --arg runId "$RUN_ID" \
-              '{namespace: $ns, domain: $domain, images: $images, versions: $versions, manifests: $manifests, runId: $runId}')"
+              '{namespace: $ns, domain: $domain, images: $images, versions: $versions, manifests: $manifests, runId: $runId}')"); then
+            echo "::error::EliasDH App refused the deploy: $RESPONSE"
+            exit 1
+          fi
+
+          jq '.data | {restarted, skipped, applied: .apply.applied, rejected: .apply.rejected, pruned: .apply.pruned}' <<< "$RESPONSE"
+          REJECTED=$(jq '.data.apply.rejected // [] | length' <<< "$RESPONSE")
+          if [ "$REJECTED" != "0" ]; then
+            jq -r '.data.apply.rejected[] | "::error::\(.kind)/\(.name // "?") was not applied: \(.reason)"' <<< "$RESPONSE"
+            exit 1
+          fi
+          LIVE_DOMAIN=$(jq -r 'if .data.apply then (.data.domain // "") else "" end' <<< "$RESPONSE")
+          if [[ "$LIVE_DOMAIN" == *.* ]]; then echo "domain=$LIVE_DOMAIN" >> "$GITHUB_OUTPUT"; fi
+      - name: Check that the site answers
+        if: ${{ steps.notify.outputs.domain != '' }}
+        env:
+          DOMAIN: ${{ steps.notify.outputs.domain }}
+        run: |
+          for attempt in $(seq 1 12); do
+            code=$(curl -sS -o /dev/null -L --max-time 15 -w '%{http_code}' "https://$DOMAIN/" || true)
+            if [ "$code" = "200" ]; then
+              echo "https://$DOMAIN answers with 200"
+              exit 0
+            fi
+            echo "Attempt $attempt: https://$DOMAIN answered with HTTP $code"
+            sleep 10
+          done
+          echo "::error::https://$DOMAIN did not answer with 200 after the deploy"
+          exit 1
